@@ -161,16 +161,22 @@ pub fn find_cc() -> Result<PathBuf> {
 }
 
 pub fn find_ar() -> Result<PathBuf> {
+    // On macOS the system `ar` (Apple cctools) cannot build archives of the ELF
+    // objects produced for the `*-hyperlight-none` targets, so skip it in favour
+    // of `llvm-ar`. On other platforms the system `ar` (e.g. GNU ar) handles
+    // ELF, so try it first.
+    #[cfg(not(target_os = "macos"))]
     if let Ok(path) = which::which("ar") {
         return Ok(path);
     }
+    find_llvm_ar().context("Could not find 'ar' or 'llvm-ar' in PATH")
+}
+
+/// Find `llvm-ar`, including version-suffixed names like `llvm-ar-20`.
+fn find_llvm_ar() -> Option<PathBuf> {
     if let Ok(path) = which::which("llvm-ar") {
-        return Ok(path);
+        return Some(path);
     }
-    // try with postfixed version llvm-ar, e.g., llvm-ar-20
     let re = Regex::new(r"llvm-ar-\d+").unwrap();
-    which::which_re(&re)
-        .context("Could not find 'ar' or 'llvm-ar' in PATH")?
-        .next()
-        .context("Could not find 'ar' or 'llvm-ar' in PATH")
+    which::which_re(&re).ok().and_then(|mut it| it.next())
 }

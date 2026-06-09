@@ -1,10 +1,14 @@
 use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
-use std::ffi::{OsStr, OsString, c_char};
+use std::env;
+#[cfg(target_os = "linux")]
+use std::ffi::c_char;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Debug;
+#[cfg(target_os = "linux")]
+use std::iter;
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
-use std::{env, iter};
 
 use anyhow::{Context, Result};
 use os_str_bytes::OsStrBytesExt;
@@ -740,42 +744,58 @@ fn exec(
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
     envs: impl IntoIterator<Item = (impl AsRef<OsStr>, impl AsRef<OsStr>)>,
 ) -> std::io::Result<Infallible> {
-    let mut env_bytes = vec![];
-    let mut env_offsets = vec![];
-    for (k, v) in envs.into_iter() {
-        env_offsets.push(env_bytes.len());
-        env_bytes.extend_from_slice(k.as_ref().as_encoded_bytes());
-        env_bytes.push(b'=');
-        env_bytes.extend_from_slice(v.as_ref().as_encoded_bytes());
-        env_bytes.push(0);
+    // macOS and other non-Linux platforms have no `execvpe`. Spawn the child,
+    // wait for it, and propagate its exit code instead of replacing the process
+    // image. (Functionally equivalent for a one-shot build/run CLI.)
+    #[cfg(not(target_os = "linux"))]
+    {
+        let status = StdCommand::new(program.as_ref())
+            .args(args)
+            .env_clear()
+            .envs(envs)
+            .status()?;
+        std::process::exit(status.code().unwrap_or(1));
     }
-    let env_ptrs = env_offsets
-        .into_iter()
-        .map(|offset| env_bytes[offset..].as_ptr() as *const c_char)
-        .chain(iter::once(std::ptr::null()))
-        .collect::<Vec<_>>();
 
-    let mut arg_bytes = vec![];
-    let mut arg_offsets = vec![];
+    #[cfg(target_os = "linux")]
+    {
+        let mut env_bytes = vec![];
+        let mut env_offsets = vec![];
+        for (k, v) in envs.into_iter() {
+            env_offsets.push(env_bytes.len());
+            env_bytes.extend_from_slice(k.as_ref().as_encoded_bytes());
+            env_bytes.push(b'=');
+            env_bytes.extend_from_slice(v.as_ref().as_encoded_bytes());
+            env_bytes.push(0);
+        }
+        let env_ptrs = env_offsets
+            .into_iter()
+            .map(|offset| env_bytes[offset..].as_ptr() as *const c_char)
+            .chain(iter::once(std::ptr::null()))
+            .collect::<Vec<_>>();
 
-    arg_offsets.push(arg_bytes.len());
-    arg_bytes.extend_from_slice(program.as_ref().as_encoded_bytes());
-    arg_bytes.push(0);
+        let mut arg_bytes = vec![];
+        let mut arg_offsets = vec![];
 
-    for arg in args {
         arg_offsets.push(arg_bytes.len());
-        arg_bytes.extend_from_slice(arg.as_ref().as_encoded_bytes());
+        arg_bytes.extend_from_slice(program.as_ref().as_encoded_bytes());
         arg_bytes.push(0);
+
+        for arg in args {
+            arg_offsets.push(arg_bytes.len());
+            arg_bytes.extend_from_slice(arg.as_ref().as_encoded_bytes());
+            arg_bytes.push(0);
+        }
+        let arg_ptrs = arg_offsets
+            .into_iter()
+            .map(|offset| arg_bytes[offset..].as_ptr() as *const c_char)
+            .chain(iter::once(std::ptr::null()))
+            .collect::<Vec<_>>();
+
+        unsafe { libc::execvpe(arg_ptrs[0], arg_ptrs.as_ptr(), env_ptrs.as_ptr()) };
+
+        Err(std::io::Error::last_os_error())
     }
-    let arg_ptrs = arg_offsets
-        .into_iter()
-        .map(|offset| arg_bytes[offset..].as_ptr() as *const c_char)
-        .chain(iter::once(std::ptr::null()))
-        .collect::<Vec<_>>();
-
-    unsafe { libc::execvpe(arg_ptrs[0], arg_ptrs.as_ptr(), env_ptrs.as_ptr()) };
-
-    Err(std::io::Error::last_os_error())
 }
 
 /// Returns `true` if the given environment variable should be preserved
